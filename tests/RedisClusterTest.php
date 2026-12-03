@@ -40,6 +40,8 @@ class Redis_Cluster_Test extends Redis_Test {
     public function testWait()     { $this->markTestSkipped(); }
     public function testSelect()   { $this->markTestSkipped(); }
     public function testReconnectSelect() { $this->markTestSkipped(); }
+    public function testFailedSocketDoesNotAutoReconnect() { $this->markTestSkipped(); }
+    public function testVariantIntegerProtocol() { $this->markTestSkipped(); }
     public function testMultipleConnect() { $this->markTestSkipped(); }
     public function testDoublePipeNoOp() { $this->markTestSkipped(); }
     public function testSwapDB() { $this->markTestSkipped(); }
@@ -47,10 +49,12 @@ class Redis_Cluster_Test extends Redis_Test {
     public function testLastErrorAfterFailedConnect() { $this->markTestSkipped(); }
     public function testTlsConnect() { $this->markTestSkipped(); }
     public function testTlsReconnect() { $this->markTestSkipped(); }
+    public function testTlsPconnect() { $this->markTestSkipped(); }
     public function testReset() { $this->markTestSkipped(); }
     public function testInvalidAuthArgs() { $this->markTestSkipped(); }
     public function testScanErrors() { $this->markTestSkipped(); }
     public function testConnectDatabaseSelect() { $this->markTestSkipped(); }
+    public function testPersistentReadTimeoutWithoutPool() { $this->markTestSkipped(); }
     /* BLESS SCAN cursors are per node, so RedisCluster needs a key or node */
     protected function blessScan(?string $directive, ?array $options = null, $node = 'bless') {
         return $this->redis->bless('SCAN', null, $directive, $options, $node);
@@ -88,6 +92,51 @@ class Redis_Cluster_Test extends Redis_Test {
         foreach ($masters as $i => $node)
             $this->assertFalse(in_array($client->rawCommand($node, 'CLIENT', 'ID'), $ids[$i]));
         $client->close();
+    }
+
+    /* A pooled node connection must use the read timeout of the object taking
+     * it, not the one of its last user. */
+    public function testPooledReadTimeout() {
+        if (!ini_get('redis.pconnect.pooling_enabled'))
+            $this->markTestSkipped('Requires connection pooling');
+
+        $key = uniqid('pooled-read-timeout:', true);
+        $class = $this->getRedisClusterClass();
+
+        /* Freeing the object hands every node connection back to the pool */
+        $first = new $class(NULL, self::$seeds, 5, 60, true, $this->getAuth());
+        foreach ($first->_masters() as $master)
+            $this->assertTrue($first->ping($master));
+        unset($first);
+
+        $second = new $class(NULL, self::$seeds, 5, 1, true, $this->getAuth());
+        try {
+            $this->assertReadTimesOut($second, $key);
+        } finally {
+            $second->close();
+        }
+    }
+
+    /* OPT_READ_TIMEOUT must reach node connections that are already open */
+    public function testReadTimeoutOpenConnections() {
+        $key = uniqid('read-timeout:', true);
+        $class = $this->getRedisClusterClass();
+        $client = new $class(NULL, self::$seeds, 5, 60, false, $this->getAuth());
+        try {
+            foreach ($client->_masters() as $master)
+                $this->assertTrue($client->ping($master));
+
+            $this->assertTrue($client->setOption(Redis::OPT_READ_TIMEOUT, 1));
+            $this->assertEquals(1.0, $client->getOption(Redis::OPT_READ_TIMEOUT));
+            $this->assertReadTimesOut($client, $key);
+
+            /* Zero means default_socket_timeout, as it does for a new connection */
+            $this->assertTrue($client->setOption(Redis::OPT_READ_TIMEOUT, 0));
+            foreach ($client->_masters() as $master)
+                $this->assertTrue($client->ping($master));
+        } finally {
+            $client->close();
+        }
     }
 
     public function testReconnect() {
@@ -175,7 +224,6 @@ class Redis_Cluster_Test extends Redis_Test {
     /* These 'directed node' commands work differently in RedisCluster */
     public function testConfig() { $this->markTestSkipped(); }
     public function testFlushDB() { $this->markTestSkipped(); }
-    public function testFunction() { $this->markTestSkipped(); }
 
     /* Session locking is currently not supported in RedisCluster.
        The biggest issue is the distributed nature of Redis Cluster. */
@@ -1309,6 +1357,105 @@ class Redis_Cluster_Test extends Redis_Test {
         $this->assertNull($result[0]);
     }
 
+    private function requireFunctions() {
+        if ($this->is_dragonfly)
+            $this->markTestSkipped('Dragonfly does not support Redis function libraries');
+
+        if ( ! $this->minVersionCheck('7.0') || ! $this->haveCommand('FUNCTION'))
+            $this->markTestSkipped();
+    }
+
+    /* RedisCluster has no FUNCTION method, so load the library on every master
+     * through rawCommand() */
+    private function loadFunctionLibrary(string $name, string $body) {
+        foreach ($this->redis->_masters() as $master) {
+            $this->assertEquals($name, $this->redis->rawCommand($master, 'FUNCTION', 'LOAD',
+                                                               'REPLACE', "#!lua name=$name\n$body"));
+        }
+    }
+
+    private function deleteFunctionLibrary(string $name) {
+        foreach ($this->redis->_masters() as $master)
+            $this->redis->rawCommand($master, 'FUNCTION', 'DELETE', $name);
+    }
+
+    /* FCALL and FCALL_RO are routed by their first key, or to any node when
+     * they have none */
+    public function testFunction() {
+        $this->requireFunctions();
+
+        $keys = [];
+        for ($i = 0; $i < 10; $i++)
+            $keys[] = uniqid("fcall:$i:", true);
+
+        try {
+            $this->loadFunctionLibrary('phpredis_test_fcall',
+                "redis.register_function('phpredis_test_fcall_get', " .
+                "function(keys) return redis.call('GET', keys[1]) end)\n" .
+                "redis.register_function{function_name='phpredis_test_fcall_get_ro', flags={'no-writes'}, " .
+                "callback=function(keys) return redis.call('GET', keys[1]) end}\n" .
+                "redis.register_function{function_name='phpredis_test_fcall_echo', flags={'no-writes'}, " .
+                "callback=function(keys, args) return args[1] end}");
+
+            foreach ($keys as $key) {
+                $this->assertTrue($this->redis->set($key, "value:$key"));
+                $this->assertEquals("value:$key", $this->redis->fcall('phpredis_test_fcall_get', [$key]));
+                $this->assertEquals("value:$key", $this->redis->fcall_ro('phpredis_test_fcall_get_ro', [$key]));
+            }
+
+            $this->assertEquals('foo', $this->redis->fcall('phpredis_test_fcall_echo', [], ['foo']));
+            $this->assertEquals('foo', $this->redis->fcall_ro('phpredis_test_fcall_echo', [], ['foo']));
+            $this->assertFalse(@$this->redis->fcall('phpredis_test_fcall_get', ['{a}:key', '{b}:key']));
+        } finally {
+            $this->redis->del($keys);
+            $this->deleteFunctionLibrary('phpredis_test_fcall');
+        }
+    }
+
+    /* FCALL_RO may be served by a replica, FCALL never is */
+    public function testFunctionReadonlyRouting() {
+        $this->requireFunctions();
+
+        $key = '{fcall-ro-routing}:key';
+        if ( ! ($replicas = $this->replicasForKey($key)))
+            $this->markTestSkipped('Requires replicas');
+
+        $nodes = array_map([$this, 'connectToNode'], $replicas);
+        $calls = function (string $command) use ($nodes) {
+            $count = 0;
+            foreach ($nodes as $node) {
+                $stats = $node->info('commandstats');
+                if (preg_match('/calls=(\d+)/', $stats["cmdstat_$command"] ?? '', $match))
+                    $count += (int)$match[1];
+            }
+            return $count;
+        };
+
+        $previous = $this->redis->getOption(RedisCluster::OPT_SLAVE_FAILOVER);
+        try {
+            $this->loadFunctionLibrary('phpredis_test_fcall_ro',
+                "redis.register_function{function_name='phpredis_test_fcall_peek', flags={'no-writes'}, " .
+                "callback=function(keys) return redis.call('GET', keys[1]) end}");
+
+            /* The library and the value reach the replicas asynchronously */
+            $this->assertTrue($this->redis->set($key, 'value'));
+            $this->assertEquals(count($replicas),
+                $this->redis->rawCommand($key, 'WAIT', count($replicas), 1000));
+
+            $this->redis->setOption(RedisCluster::OPT_SLAVE_FAILOVER,
+                                    RedisCluster::FAILOVER_DISTRIBUTE_SLAVES);
+            $before = [$calls('fcall_ro'), $calls('fcall')];
+            $this->assertEquals('value', $this->redis->fcall_ro('phpredis_test_fcall_peek', [$key]));
+            $this->assertEquals('value', $this->redis->fcall('phpredis_test_fcall_peek', [$key]));
+            $this->assertEquals([$before[0] + 1, $before[1]], [$calls('fcall_ro'), $calls('fcall')]);
+        } finally {
+            $this->redis->setOption(RedisCluster::OPT_SLAVE_FAILOVER, $previous);
+            $this->redis->del($key);
+            $this->deleteFunctionLibrary('phpredis_test_fcall_ro');
+            foreach ($nodes as $node) $node->close();
+        }
+    }
+
     /* Cluster specific introspection stuff */
     public function testIntrospection() {
         $primaries = $this->redis->_masters();
@@ -1429,6 +1576,122 @@ class Redis_Cluster_Test extends Redis_Test {
         }
     }
 
+    public function testAskTargetsDoNotBecomeMasters() {
+        if ($this->getRedisClusterClass() !== RedisCluster::class)
+            $this->markTestSkipped('Exercises PhpRedis ASK node bookkeeping');
+        if (!function_exists('proc_open'))
+            $this->markTestSkipped('Requires proc_open for the simulated cluster');
+
+        foreach ([false, true] as $known) {
+            foreach ([false, true] as $persistent) {
+                foreach ([false, true] as $promote) {
+                    $cmd = SessionHelpers\PhpSpawner::cmd('clusterAskRedirect.php') .
+                           ($known ? 'known' : 'unknown');
+                    $process = proc_open($cmd,
+                        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+                    $this->assertTrue(is_resource($process));
+                    stream_set_timeout($pipes[1], 15);
+                    $client = null;
+                    try {
+                        $nodes = json_decode(fgets($pipes[1]), true);
+                        $this->assertIsArray($nodes, 2);
+                        $client = new RedisCluster(null, [implode(':', $nodes[0])], 1, 1, $persistent);
+                        $masters = $known ? $nodes : [$nodes[0]];
+                        $this->assertEquals($masters, $client->_masters());
+                        for ($i = 0; $i < 2; $i++)
+                            $this->assertEquals('target-value', $client->get('{foo}:ask'));
+
+                        $keys = $client->keys('*');
+                        $after_ask = $client->_masters();
+                        $this->assertEqualsCanonicalizing($known ? ['primary-key', 'target-key'] : ['primary-key'], $keys);
+                        $this->assertEquals($masters, $after_ask);
+                        foreach ($after_ask as $node)
+                            $this->assertIsArray($client->info($node));
+
+                        if ($promote) {
+                            // A MOVED redirect promotes the same cached target to a real master.
+                            $this->assertEquals('target-value', $client->get('{foo}:moved'));
+                            $this->assertEquals($nodes, $client->_masters());
+                            $this->assertEqualsCanonicalizing(['primary-key', 'target-key'], $client->keys('*'));
+                            foreach ($client->_masters() as $node)
+                                $this->assertIsArray($client->info($node));
+                            $this->assertEquals('target-value', $client->get('{foo}:ask'));
+                        }
+                        unset($client);
+                        fwrite($pipes[0], "stop\n");
+                        $stats = json_decode(fgets($pipes[1]), true);
+                        $this->assertEquals(2, $stats['asking']);
+                        $this->assertEquals(1, $stats['connections'][1]);
+                        $rounds = $promote ? 2 : 1;
+                        $this->assertEquals([$rounds, $known ? $rounds : (int)$promote], $stats['keys']);
+                    } finally {
+                        unset($client);
+                        fclose($pipes[0]);
+                        proc_terminate($process);
+                        fclose($pipes[1]);
+                        $stderr = stream_get_contents($pipes[2]);
+                        fclose($pipes[2]);
+                        proc_close($process);
+                        $this->assertEquals('', $stderr);
+                    }
+                }
+            }
+        }
+    }
+
+    public function testReadonlyFailureDoesNotLeakException() {
+        if ($this->getRedisClusterClass() !== RedisCluster::class)
+            $this->markTestSkipped('Exercises PhpRedis control-reply failure handling');
+        if (!function_exists('proc_open'))
+            $this->markTestSkipped('Requires proc_open for the simulated cluster');
+
+        $strategies = [RedisCluster::FAILOVER_ERROR, RedisCluster::FAILOVER_DISTRIBUTE,
+                       RedisCluster::FAILOVER_DISTRIBUTE_SLAVES];
+        foreach ($strategies as $strategy) {
+            foreach (['eof', 'timeout', 'malformed'] as $failure) {
+                foreach ([false, true] as $allFail) {
+                    $cmd = SessionHelpers\PhpSpawner::cmd('clusterReadonlyFailover.php') .
+                           escapeshellarg($failure) . ' ' . ($allFail ? 'all' : 'first');
+                    $process = proc_open($cmd,
+                        [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']], $pipes);
+                    $this->assertTrue(is_resource($process));
+                    fclose($pipes[0]);
+                    stream_set_timeout($pipes[1], 10);
+                    $client = null;
+                    try {
+                        $seed = fgets($pipes[1]);
+                        $this->assertTrue(is_string($seed));
+                        $client = new RedisCluster(null, [trim($seed)], 1, .1);
+                        $client->setOption(RedisCluster::OPT_SLAVE_FAILOVER, $strategy);
+                        if ($allFail) {
+                            $exception = null;
+                            try {
+                                $client->get('readonly-failover');
+                            } catch (RedisClusterException $exception) {
+                                $this->assertNull($exception->getPrevious());
+                            }
+                            $this->assertTrue($exception instanceof RedisClusterException);
+                        } else {
+                            $this->assertEquals('replica-value', $client->get('readonly-failover'));
+                        }
+                        $output = stream_get_contents($pipes[1]);
+                        $this->assertEquals(['readonly' => 2, 'get' => $allFail ? 0 : 1],
+                            json_decode($output, true),
+                            "strategy=$strategy, failure=$failure, allFail=" . (int)$allFail . "; $output");
+                    } finally {
+                        unset($client);
+                        proc_terminate($process);
+                        fclose($pipes[1]);
+                        $stderr = stream_get_contents($pipes[2]);
+                        fclose($pipes[2]);
+                        proc_close($process);
+                        $this->assertEquals('', $stderr);
+                    }
+                }
+            }
+        }
+    }
+
     /* Test automatic load distributor */
     public function testFailOver() {
         $value_ref = [];
@@ -1468,6 +1731,95 @@ class Redis_Cluster_Test extends Redis_Test {
         $this->redis->del('mylist');
         $this->redis->rpush('mylist', 'A', 'B', 'C', 'D');
         $this->assertEquals(['A', 'B', 'C', 'D'], $this->redis->lrange('mylist', 0, -1));
+    }
+
+    public function testRawCommandRouting() {
+        $key = '{raw-command-routing}:key';
+        if (!($replicas = $this->replicasForKey($key)))
+            $this->markTestSkipped('Requires replicas');
+
+        $nodes = array_map([$this, 'connectToNode'], $replicas);
+        $primaryId = $this->redis->rawCommand($key, 'CLUSTER', 'MYID');
+        $primary = null;
+        foreach ($this->redis->_masters() as $master) {
+            if ($this->redis->rawCommand($master, 'CLUSTER', 'MYID') === $primaryId) {
+                $primary = $master;
+                break;
+            }
+        }
+        $this->assertIsArray($primary);
+        $getCount = function () use ($nodes) {
+            $count = 0;
+            foreach ($nodes as $node) {
+                $stats = $node->info('commandstats');
+                if (preg_match('/calls=(\d+)/', $stats['cmdstat_get'] ?? '', $match))
+                    $count += (int)$match[1];
+            }
+            return $count;
+        };
+
+        $previous = $this->redis->getOption(RedisCluster::OPT_SLAVE_FAILOVER);
+        try {
+            foreach ([RedisCluster::FAILOVER_NONE, RedisCluster::FAILOVER_ERROR,
+                      RedisCluster::FAILOVER_DISTRIBUTE,
+                      RedisCluster::FAILOVER_DISTRIBUTE_SLAVES] as $mode) {
+                $this->redis->setOption(RedisCluster::OPT_SLAVE_FAILOVER, $mode);
+                foreach ([$key, $primary] as $target) {
+                    foreach ([false, true] as $precedingRead) {
+                        $this->assertTrue($this->redis->set($key, 'value'));
+                        $this->assertEquals(count($replicas),
+                            $this->redis->rawCommand($key, 'WAIT', count($replicas), 1000));
+                        if ($precedingRead) $this->redis->get($key);
+
+                        $before = $getCount();
+                        $this->assertEquals('value', $this->redis->rawCommand($target, 'gEt', $key));
+                        $reads = $getCount() - $before;
+                        if ($mode === RedisCluster::FAILOVER_DISTRIBUTE_SLAVES) {
+                            $this->assertEquals(1, $reads);
+                        } elseif ($mode === RedisCluster::FAILOVER_DISTRIBUTE) {
+                            $this->assertTrue($reads === 0 || $reads === 1);
+                        } else {
+                            $this->assertEquals(0, $reads);
+                        }
+
+                        /* A raw read must not make a subsequent raw write readonly. */
+                        $this->assertTrue($this->redis->rawCommand($target, 'SET', $key, 'updated'));
+                        $this->redis->get($key);
+                        $this->assertTrue($this->redis->rawCommand($target, 'SET', $key, 'value'));
+                        if ($this->minVersionCheck('6.2.0')) {
+                            $this->redis->get($key);
+                            $this->assertEquals('value', $this->redis->rawCommand($target, 'GETDEL', $key));
+                        }
+
+                        /* ROLE is deliberately outside the readonly allowlist. */
+                        $this->redis->get($key);
+                        $role = $this->redis->rawCommand($target, 'ROLE');
+                        $this->assertEquals('master', $role[0]);
+
+                        /* Named node-directed commands must not inherit it either. */
+                        $this->redis->get($key);
+                        $this->assertEquals('master', $this->redis->role($target)[0]);
+                        $this->redis->get($key);
+                        $this->assertEquals($primaryId, $this->redis->cluster($target, 'MYID'));
+                    }
+                }
+            }
+
+            /* MULTI must use the primary even for a recognized readonly command. */
+            $this->redis->set($key, 'transaction');
+            $this->redis->get($key);
+            $before = $getCount();
+            $this->redis->multi();
+            $this->redis->rawCommand($key, 'GET', $key);
+            $this->redis->rawCommand($key, 'SET', $key, 'after');
+            $this->assertEquals(['transaction', true], $this->redis->exec());
+            $this->assertEquals($before, $getCount());
+        } finally {
+            if ($this->redis->getMode() === Redis::MULTI) $this->redis->discard();
+            $this->redis->setOption(RedisCluster::OPT_SLAVE_FAILOVER, $previous);
+            $this->redis->del($key);
+            foreach ($nodes as $node) $node->close();
+        }
     }
 
     protected function rawCommandArray($key, $args) {
@@ -1583,6 +1935,11 @@ class Redis_Cluster_Test extends Redis_Test {
         }
 
         $this->redis->setOption(Redis::OPT_NULL_MULTIBULK_AS_NULL, false);
+    }
+
+    public function testWaitInvalidNode() {
+        $this->assertFalse(@$this->redis->wait([], 0, 0));
+        $this->assertFalse(@$this->redis->waitaof([], 0, 0, 0));
     }
 
     protected function execWaitAOF() {

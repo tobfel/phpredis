@@ -315,7 +315,7 @@ typedef struct clusterMultiCmd {
  * we don't encode errors, here as that's handled in the cluster structure. */
 typedef struct clusterReply {
     REDIS_REPLY_TYPE type;         /* Our reply type */
-    size_t integer;                /* Integer reply */
+    long long integer;            /* Signed 64-bit integer reply */
     long long len;                 /* Length of our string */
     char *str;                     /* String reply */
     long long elements;            /* Count of array elements */
@@ -389,6 +389,7 @@ cluster_send_rcmd_ex(redisCluster *c, short slot, RedisCmd *cmd)
 
 PHP_REDIS_API void cluster_disconnect(redisCluster *c, int force);
 PHP_REDIS_API int cluster_reconnect(redisCluster *c);
+PHP_REDIS_API void cluster_set_read_timeout(redisCluster *c);
 
 PHP_REDIS_API int cluster_send_exec(redisCluster *c, short slot);
 PHP_REDIS_API int cluster_send_discard(redisCluster *c, short slot);

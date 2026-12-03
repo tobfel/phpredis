@@ -172,7 +172,7 @@ cluster_multibulk_resp_recursive(RedisSock *sock, size_t elements,
     int i;
     size_t sz;
     clusterReply *r;
-    long len;
+    long long len;
     char buf[1024];
 
     for (i = 0; i < elements; i++) {
@@ -361,9 +361,10 @@ static int cluster_send_direct(RedisSock *redis_sock, const char *cmd, size_t cm
     /* Connect to the socket if we aren't yet and send our command, validate the reply type, and consume the first line */
     if (!cluster_send_payload(redis_sock, cmd, cmd_len)) return -1;
 
-    /* A mismatched or incomplete reply leaves unread bytes on the socket */
+    /* A mismatched or incomplete reply leaves unread bytes on the socket.
+     * Leave exceptions to the caller, which may recover by trying another node. */
     if (!cluster_validate_reply_type(redis_sock, type) ||
-        redis_sock_gets(redis_sock, buf, sizeof(buf), &len) < 0)
+        redis_sock_gets_silent(redis_sock, buf, sizeof(buf), &len) < 0)
     {
         redis_sock_disconnect(redis_sock, 1, 1);
         return -1;
@@ -668,7 +669,7 @@ clusterReply* cluster_get_slots(RedisSock *redis_sock)
 {
     clusterReply *r;
     REDIS_REPLY_TYPE type;
-    long len;
+    long long len;
 
     // Send the command to the socket and consume reply type
     if (redis_sock_write(redis_sock, RESP_CLUSTER_SLOTS_CMD,
@@ -1377,6 +1378,31 @@ PHP_REDIS_API void cluster_disconnect(redisCluster *c, int force) {
     } ZEND_HASH_FOREACH_END();
 }
 
+/* Give every seed and node our read timeout, applying it at once to the ones
+ * that are connected, as Redis::setOption() does for its stream.  c->waitms
+ * keeps its value: for a negative read timeout the constructor's formula gives
+ * a negative limit, which ends the redirect loop after the first MOVED or ASK. */
+PHP_REDIS_API void cluster_set_read_timeout(redisCluster *c) {
+    const redisClusterNode *node, *slave;
+    RedisSock *seed;
+
+    ZEND_HASH_FOREACH_PTR(c->seeds, seed) {
+        redis_sock_set_read_timeout(seed, c->flags->read_timeout);
+    } ZEND_HASH_FOREACH_END();
+
+    ZEND_HASH_FOREACH_PTR(c->nodes, node) {
+        if (node == NULL) continue;
+
+        redis_sock_set_read_timeout(node->sock, c->flags->read_timeout);
+
+        if (node->slaves) {
+            ZEND_HASH_FOREACH_PTR(node->slaves, slave) {
+                redis_sock_set_read_timeout(slave->sock, c->flags->read_timeout);
+            } ZEND_HASH_FOREACH_END();
+        }
+    } ZEND_HASH_FOREACH_END();
+}
+
 PHP_REDIS_API int cluster_reconnect(redisCluster *c) {
     const redisClusterNode *node, *slave;
     RedisSock **socks;
@@ -1753,7 +1779,7 @@ PHP_REDIS_API short cluster_send_command(redisCluster *c, short slot, const char
     c->cmd_sock = cluster_slot_master_sock(c, slot);
 
     /* Get the current time in milliseconds to handle any timeout */
-    const long msstart = c->waitms ? mstime() : 0;
+    const long long msstart = c->waitms ? mstime() : 0;
 
     /* Our main cluster request/reply loop.  This loop runs until we're able to
      * get a valid reply from a node, hit our "request" timeout, or encounter a
@@ -2366,7 +2392,8 @@ static void cluster_mbulk_variant_resp(const clusterReply *r, int null_mbulk_as_
 
     switch(r->type) {
         case TYPE_INT:
-            add_next_index_long(z_ret, r->integer);
+            redis_zval_long_long(&z_sub_ele, r->integer);
+            add_next_index_zval(z_ret, &z_sub_ele);
             break;
         case TYPE_LINE:
             if (r->str) {
@@ -2418,7 +2445,7 @@ cluster_variant_resp_generic(INTERNAL_FUNCTION_PARAMETERS, redisCluster *c,
     if (cluster_is_atomic(c)) {
         switch(r->type) {
             case TYPE_INT:
-                RETVAL_LONG(r->integer);
+                redis_zval_long_long(return_value, r->integer);
                 break;
             case TYPE_ERR:
                 RETVAL_FALSE;
@@ -2455,7 +2482,8 @@ cluster_variant_resp_generic(INTERNAL_FUNCTION_PARAMETERS, redisCluster *c,
     } else {
         switch(r->type) {
             case TYPE_INT:
-                add_next_index_long(&c->multi_resp, r->integer);
+                redis_zval_long_long(&zv, r->integer);
+                add_next_index_zval(&c->multi_resp, &zv);
                 break;
             case TYPE_ERR:
                 add_next_index_bool(&c->multi_resp, 0);
@@ -2507,7 +2535,8 @@ PHP_REDIS_API void
 cluster_variant_resp(INTERNAL_FUNCTION_PARAMETERS, redisCluster *c,
                      RedisCmdCtx ctx)
 {
-    cluster_variant_resp_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, c, 0, ctx);
+    cluster_variant_resp_generic(INTERNAL_FUNCTION_PARAM_PASSTHRU, c,
+                                 ctx.mode == REDIS_CTX_VARIANT_STRINGS, ctx);
 }
 
 PHP_REDIS_API void cluster_variant_raw_resp(INTERNAL_FUNCTION_PARAMETERS, redisCluster *c,
@@ -2864,6 +2893,11 @@ cluster_xinfo_resp(INTERNAL_FUNCTION_PARAMETERS, redisCluster *c,
                    RedisCmdCtx ctx)
 {
     zval z_ret;
+
+    if (ctx.mode == REDIS_CTX_VARIANT_STRINGS) {
+        cluster_variant_resp_strings(INTERNAL_FUNCTION_PARAM_PASSTHRU, c, ctx);
+        return;
+    }
 
     array_init(&z_ret);
     if (redis_read_xinfo_response(c->cmd_sock, &z_ret, c->reply_len) != SUCCESS) {

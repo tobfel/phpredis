@@ -128,7 +128,9 @@ class Redis {
     public const OPT_PREFIX = UNKNOWN;
 
     /**
-     * Used to set the read timeout for the connection.
+     * Used to set the read timeout for the connection, in seconds. 0 uses PHP's
+     * default_socket_timeout and -1 means no limit, also when it is set on a
+     * connection that is already open.
      *
      * @var int
      * @cvalue REDIS_OPT_READ_TIMEOUT
@@ -1196,13 +1198,16 @@ class Redis {
      * @param int         $port           The Redis server port.  Defaults to
      *                                    6379.
      * @param float       $timeout        The connection timeout in seconds.
-     *                                    Defaults to 0 (no timeout).
+     *                                    Defaults to 0, which uses PHP's
+     *                                    default_socket_timeout.
      * @param string|null $persistent_id  If set, a persistent connection will
      *                                    be made with this ID.
      * @param int         $retry_interval The number of milliseconds to wait
      *                                    between connection attempts.
      * @param float       $read_timeout   The read timeout in seconds.
-     *                                    Defaults to 0 (no timeout).
+     *                                    Defaults to 0, which uses PHP's
+     *                                    default_socket_timeout. -1 means
+     *                                    no limit.
      * @param array|null  $context        An optional stream context to use
      *                                    when connecting.
      *                                    See `\Redis::__construct()` for more
@@ -1789,7 +1794,7 @@ class Redis {
      * @param float  $radius  The radius of the area to include.
      * @param string $unit    The unit of the provided radius ('m', 'km', 'ft', or 'mi').
      *                        See {@link Redis::geodist} for possible units.
-     * @param array  $options An array of options that modifies how the command behaves.
+     * @param array|null $options An array of options that modifies how the command behaves.
      *                        ```php
      *                        $options = [
      *                            'WITHCOORD', // Return members and their coordinates.
@@ -1810,7 +1815,7 @@ class Redis {
      *
      * @example $redis->georadius('cities', -122.335167, 47.608013, 1000, 'km');
      */
-    public function georadius(string $key, float $lng, float $lat, float $radius, string $unit, array $options = []): mixed;
+    public function georadius(string $key, float $lng, float $lat, float $radius, string $unit, ?array $options = []): mixed;
 
     /**
      * A read-only variant of `GEORADIUS` that may be executed on replicas.
@@ -1822,7 +1827,7 @@ class Redis {
      * $redis->georadius_ro('cities', -122.335167, 47.608013, 100, 'km');
      *
      */
-    public function georadius_ro(string $key, float $lng, float $lat, float $radius, string $unit, array $options = []): mixed;
+    public function georadius_ro(string $key, float $lng, float $lat, float $radius, string $unit, ?array $options = []): mixed;
 
     /**
      * Similar to `GEORADIUS` except it uses a member as the center of the query.
@@ -1832,7 +1837,7 @@ class Redis {
      * @param float  $radius  The radius from the member to include.
      * @param string $unit    The unit of the provided radius
      *                        See {@link Redis::geodist} for possible units.
-     * @param array  $options An array with various options to modify the command's behavior.
+     * @param array|null $options An array with various options to modify the command's behavior.
      *                        See {@link Redis::georadius} for options.
      *
      * @return mixed This command can return various things depending on options.
@@ -1841,7 +1846,7 @@ class Redis {
      *
      * @example $redis->georadiusbymember('cities', 'Seattle', 200, 'mi');
      */
-    public function georadiusbymember(string $key, string $member, float $radius, string $unit, array $options = []): mixed;
+    public function georadiusbymember(string $key, string $member, float $radius, string $unit, ?array $options = []): mixed;
 
     /**
      * This is the read-only variant of `GEORADIUSBYMEMBER` that can be run on replicas.
@@ -1852,7 +1857,7 @@ class Redis {
      * $redis->georadiusbymember_ro('cities', 'Seattle', 200, 'mi');
      *
      */
-    public function georadiusbymember_ro(string $key, string $member, float $radius, string $unit, array $options = []): mixed;
+    public function georadiusbymember_ro(string $key, string $member, float $radius, string $unit, ?array $options = []): mixed;
 
     /**
      * Search a geospatial sorted set for members in various ways.
@@ -1864,7 +1869,7 @@ class Redis {
      *                                  a two-element array representing the width and height of a box
      *                                  to search.
      * @param string          $unit     The unit of our shape.  See {@link Redis::geodist} for possible units.
-     * @param array           $options  See {@link Redis::georadius} for options.  Note that the `STORE`
+     * @param array|null      $options  See {@link Redis::georadius} for options.  Note that the `STORE`
      *                                  options are not allowed for this command.
      *
      * @see https://redis.io/docs/latest/commands/geosearch/
@@ -1873,7 +1878,7 @@ class Redis {
      * $redis->geosearch('cities', 'Seattle', 50, 'km', ['WITHDIST']);
      *
      */
-    public function geosearch(string $key, array|string $position, array|int|float $shape, string $unit, array $options = []): array;
+    public function geosearch(string $key, array|string $position, array|int|float $shape, string $unit, ?array $options = []): array;
 
     /**
      * Search a geospatial sorted set for members within a given area or range, storing the results into
@@ -1887,7 +1892,7 @@ class Redis {
      *                                  a two-element array representing the width and height of a box
      *                                  to search.
      * @param string          $unit     The unit of our shape.  See {@link Redis::geodist} for possible units.
-     * @param array           $options
+     * @param array|null      $options
      *                        ```php
      *                        $options = [
      *                            'ASC',       // Use 'DESC' for descending order.
@@ -1902,7 +1907,7 @@ class Redis {
      * $redis->geosearchstore('west:cities', 'cities', 'Seattle', 50, 'km', ['DESC']);
      *
      */
-    public function geosearchstore(string $dst, string $src, array|string $position, array|int|float $shape, string $unit, array $options = []): Redis|array|int|false;
+    public function geosearchstore(string $dst, string $src, array|string $position, array|int|float $shape, string $unit, ?array $options = []): Redis|array|int|false;
 
     /**
      * Retrieve a string key's value.
@@ -4230,7 +4235,7 @@ class Redis {
      * | OPT_SCAN        | enum | Redis::SCAN_RETRY, or Redis::SCAN_NORETRY.  Whether PhpRedis should automatically SCAN again when zero keys but a nonzero iterator are returned. |
      * | OPT_SERIALIZER  | enum | Set the automatic data serializer.<br>`Redis::SERIALIZER_NONE`<br>`Redis::SERIALIZER_PHP`<br>`Redis::SERIALIZER_IGBINARY`<br>`Redis::SERIALIZER_MSGPACK`, `Redis::SERIALIZER_JSON`<br>`Redis::SERIALIZER_PHPSER`|
      * | OPT_PREFIX | string | A string PhpRedis will use to prefix every key we read or write. |
-     * | OPT_READ_TIMEOUT | float | How long PhpRedis will block for a response from Redis before throwing a 'read error on connection' exception. |
+     * | OPT_READ_TIMEOUT | float | How long PhpRedis will block for a response from Redis before throwing a 'read error on connection' exception. 0 uses PHP's default_socket_timeout and -1 means no limit, also on a connection that is already open. |
      * | OPT_TCP_KEEPALIVE | bool |   Set or disable TCP_KEEPALIVE on the connection. |
      * | OPT_COMPRESSION | enum | Set the compression algorithm<br>`Redis::COMPRESSION_NONE`<br>`Redis::COMPRESSION_LZF`<br>`Redis::COMPRESSION_LZ4`<br> `Redis::COMPRESSION_ZSTD` |
      * | OPT_REPLY_LITERAL | bool | If set to true, PhpRedis will return the literal string Redis returns for LINE replies (e.g. '+OK'), rather than `true`. |
@@ -4969,7 +4974,7 @@ class Redis {
      * @param string $group    Our consumer group.
      * @param string $consumer Our consumer.
      * @param int    $min_idle The minimum idle-time in milliseconds a message must have for ownership to be transferred.
-     * @param array  $options  An options array that modifies how the command operates.
+     * @param array|null $options  An options array that modifies how the command operates.
      *
      *                         ```php
      *                         // IDLE and TIME are mutually exclusive.
@@ -5008,7 +5013,7 @@ class Redis {
      * $pending = $redis->xPending('ships', 'combatants');
      * var_dump($pending);
      */
-    public function xclaim(string $key, string $group, string $consumer, int $min_idle, array $ids, array $options): Redis|array|bool;
+    public function xclaim(string $key, string $group, string $consumer, int $min_idle, array $ids, ?array $options = null): Redis|array|bool;
 
     /**
      * Remove one or more specific IDs from a stream.

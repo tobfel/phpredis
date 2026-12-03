@@ -1137,6 +1137,10 @@ redis_fcall_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock, const char 
         } ZEND_HASH_FOREACH_END();
     }
 
+    /* No keys, so pick a random slot */
+    if (cmd->slot == -1)
+        redis_cmd_randslot(cmd);
+
     return cmd;
 }
 
@@ -3054,11 +3058,11 @@ static void redis_cmd_cat_hash_fields(RedisCmd *cmd, HashTable *ht) {
 void redis_cmd_ctx_hash_dtor(void *ptr) {
     HashTable *ht = ptr;
 
-    if (GC_REFCOUNT(ht) == 1) {
-        zend_hash_destroy(ht);
-        FREE_HASHTABLE(ht);
-    } else {
-        GC_DELREF(ht);
+    /* The reply loops hand this table out as the reply, which may have been
+     * released already and left the table in the GC root buffer.
+     * zend_array_destroy() takes it out of the buffer before freeing it. */
+    if (GC_DELREF(ht) == 0) {
+        zend_array_destroy(ht);
     }
 }
 
@@ -6428,7 +6432,7 @@ RedisCmd *redis_xread_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock) {
     HashTable *streams;
     RedisCmd *cmd;
 
-    ZEND_PARSE_PARAMETERS_START(1, -1)
+    ZEND_PARSE_PARAMETERS_START(1, 3)
         Z_PARAM_ARRAY_HT(streams)
         Z_PARAM_OPTIONAL
         Z_PARAM_LONG(count)
@@ -6602,6 +6606,7 @@ static int64_t get_xclaim_i64_arg(const char *key, const zval *zv) {
     if (zval_get_i64(zv, &retval) == FAILURE || retval < 0) {
         php_error_docref(NULL, E_WARNING,
             "Invalid XCLAIM option '%s' will be ignored", key);
+        return -1;
     }
 
     return retval;
@@ -6645,10 +6650,10 @@ static void get_xclaim_options(xclaimOptions *dst, HashTable *ht) {
 
 /* Append XCLAIM options */
 static void redis_cmd_cat_xclaim_options(RedisCmd *cmd, const xclaimOptions *opt) {
-    /* IDLE/TIME long */
+    /* IDLE/TIME can exceed zend_long on 32-bit PHP. */
     if (opt->idle.type != NULL && opt->idle.time != -1) {
         redis_cmd_cat_str(cmd, opt->idle.type, strlen(opt->idle.type));
-        redis_cmd_cat_long(cmd, opt->idle.time);
+        redis_cmd_cat_u64(cmd, opt->idle.time);
     }
 
     /* RETRYCOUNT */
@@ -6800,6 +6805,9 @@ RedisCmd *redis_xgroup_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock)
     cmd = redis_cmd_create_literal(redis_sock, "XGROUP");
     redis_cmd_cat_zstr(cmd, op);
 
+    if (nargs == 0)
+        redis_cmd_set_ctx_mode(cmd, REDIS_CTX_VARIANT_STRINGS);
+
     if (nargs-- > 0) redis_cmd_cat_key_zstr(cmd, key);
     if (nargs-- > 0) redis_cmd_cat_zstr(cmd, group);
     if (nargs-- > 0) redis_cmd_cat_zstr(cmd, id_or_consumer);
@@ -6809,6 +6817,9 @@ RedisCmd *redis_xgroup_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock)
         redis_cmd_cat_literal(cmd, "ENTRIESREAD");
         redis_cmd_cat_long(cmd, entries_read);
     }
+
+    if (cmd->slot == -1)
+        redis_cmd_randslot(cmd);
 
     return cmd;
 }
@@ -6839,6 +6850,9 @@ RedisCmd *redis_xinfo_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock) {
     cmd = redis_cmd_create_literal(redis_sock, "XINFO");
     redis_cmd_cat_zstr(cmd, op);
 
+    if (zend_string_equals_literal_ci(op, "HELP"))
+        redis_cmd_set_ctx_mode(cmd, REDIS_CTX_VARIANT_STRINGS);
+
     if (key != NULL)
         redis_cmd_cat_key_zstr(cmd, key);
     if (arg != NULL)
@@ -6848,6 +6862,9 @@ RedisCmd *redis_xinfo_cmd(INTERNAL_FUNCTION_PARAMETERS, RedisSock *redis_sock) {
         redis_cmd_cat_literal(cmd, "COUNT");
         redis_cmd_cat_long(cmd, count);
     }
+
+    if (cmd->slot == -1)
+        redis_cmd_randslot(cmd);
 
     return cmd;
 }
@@ -7540,7 +7557,6 @@ void redis_setoption_handler(INTERNAL_FUNCTION_PARAMETERS,
     zend_long val_long, option;
     zval *val;
     zend_string *val_str;
-    struct timeval read_tv;
     int tcp_keepalive = 0;
     const php_netstream_data_t *sock;
 
@@ -7614,15 +7630,8 @@ void redis_setoption_handler(INTERNAL_FUNCTION_PARAMETERS,
             }
             RETURN_TRUE;
         case REDIS_OPT_READ_TIMEOUT:
-            redis_sock->read_timeout = zval_get_double(val);
-            if (redis_sock->stream) {
-                read_tv.tv_sec  = (time_t)redis_sock->read_timeout;
-                read_tv.tv_usec = (int)((redis_sock->read_timeout -
-                                         read_tv.tv_sec) * 1000000);
-                php_stream_set_option(redis_sock->stream,
-                                      PHP_STREAM_OPTION_READ_TIMEOUT, 0,
-                                      &read_tv);
-            }
+            redis_sock_set_read_timeout(redis_sock, zval_get_double(val));
+            if (c) cluster_set_read_timeout(c);
             RETURN_TRUE;
         case REDIS_OPT_TCP_KEEPALIVE:
 
