@@ -28,6 +28,11 @@ jobs:
 
       - name: Build phpredis with igbinary
         uses: php/php-windows-builder/extension@v1
+        env:
+          # UEBERGANG PHP 8.6: der Builder holt igbinary fest als neuestes PECL-Release (3.2.16), das noch das in 8.6
+          # entfernte zval_dtor() nutzt (Link-Fehler LNK2019). cl.exe liest CL als zusaetzliche Optionen; der Alias
+          # entspricht der bis 8.5 in PHP definierten Makro-Definition. Entfernen, sobald ein igbinary-Release 8.6 kann.
+          CL: ${{ matrix.php == '8.6' && '/Dzval_dtor=zval_ptr_dtor_nogc' || '' }}
         with:
           arch: x64
           php-version: ${{ matrix.php }}
